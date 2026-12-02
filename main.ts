@@ -12,11 +12,11 @@
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildDossier } from './vendor/makefun-game.ts';
+import { buildDossier, canonicalJson } from './vendor/makefun-game.ts';
 import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTES, INDEX_HTML_MAX_BYTES, type DossierCaps } from './vendor/makefun-game.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
@@ -38,17 +38,93 @@ const caps: DossierCaps = {
   game_max_bytes: 50331648,
   game_path_max_bytes: 1000,
 };
+// The dossier's text opens with a summary of the entry itself (entrySummary, below): buildDossier's own head is
+// aggregate counts, and the judge reads the text top-down. The summary's bytes are reserved out of text_max_bytes,
+// so the text the scorer caps is the summary plus what buildDossier writes, never more than caps.text_max_bytes.
+const summary = entrySummary(here);
+const buildCaps: DossierCaps = { ...caps, text_max_bytes: caps.text_max_bytes - Buffer.byteLength(summary) };
 try {
-  writeFileSync(
-    join(out, 'dossier.json'),
-    buildDossier(out, caps),
-  );
+  const doc = JSON.parse(Buffer.from(buildDossier(out, buildCaps)).toString('utf8')) as { text: string };
+  doc.text = summary + doc.text;
+  writeFileSync(join(out, 'dossier.json'), canonicalJson(doc));
 } catch (err) {
   if (!(err instanceof DossierError)) throw err;
   // buildDossier stops at its first refusal; print every one, each path with the cap it is over, and exit 1. The
   // grader keeps a run's output from you, so a local run (above) is where you read this before you submit.
-  console.error(refusalReport(out, 'game', caps, err));
+  console.error(refusalReport(out, 'game', buildCaps, err));
   process.exitCode = 1;
+}
+
+// ---- entry summary: the head of the dossier's text ----
+
+/** Lines in a file's bytes: one per newline, plus one for a last line no newline ends; an empty file has none. */
+function countLines(bytes: Buffer): number {
+  if (bytes.length === 0) return 0;
+  let n = 0;
+  for (const b of bytes) if (b === 0x0a) n++;
+  return bytes[bytes.length - 1] === 0x0a ? n : n + 1;
+}
+
+/**
+ * The head main.ts puts on the dossier's text, built from the entry beside this file: the game's title and its
+ * own one-line description (game/index.html's <title> and the canvas's aria-label), an outline of every file
+ * under game/ with its line count, and the screenshots in name order (the first is the cover) with the captions
+ * shots.json gives them; a shot shots.json does not name, or names without a caption, is listed plain.
+ * Everything is read in sorted order, so two runs write the same head.
+ */
+function entrySummary(dir: string): string {
+  const gameDir = join(dir, 'game');
+  const html = readFileSync(join(gameDir, 'index.html'), 'utf8');
+  const title = /<title>([^<]*)<\/title>/.exec(html)?.[1]?.trim() || 'Untitled game';
+  const rawBlurb = /<canvas[^>]*aria-label="([^"]*)"/.exec(html)?.[1]?.trim() ?? '';
+  // The aria-label opens with the title ("Neon Drift Arena: drift your ship, ..."): the heading above already
+  // names the game, so the description keeps only what follows it, as a sentence.
+  const rest = rawBlurb.startsWith(`${title}:`) ? rawBlurb.slice(title.length + 1).trim() : rawBlurb;
+  const blurb = rest === '' ? '' : rest[0]!.toUpperCase() + rest.slice(1);
+
+  const outline: string[] = [];
+  const walk = (rel: string): void => {
+    const entries = readdirSync(rel === '' ? gameDir : join(gameDir, rel), { withFileTypes: true })
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const e of entries) {
+      const path = rel === '' ? e.name : `${rel}/${e.name}`;
+      if (e.isDirectory()) walk(path);
+      else if (e.isFile()) outline.push(`- game/${path}: ${countLines(readFileSync(join(gameDir, path)))} lines`);
+    }
+  };
+  walk('');
+
+  const captions = new Map<string, string>();
+  try {
+    const shots = JSON.parse(readFileSync(join(dir, 'shots.json'), 'utf8')) as { name?: unknown; caption?: unknown }[];
+    for (const s of shots) {
+      if (typeof s?.name === 'string' && typeof s?.caption === 'string') captions.set(s.name, s.caption);
+    }
+  } catch {
+    // No readable shots.json: the screenshots are still listed, without captions.
+  }
+  const shotLines = readdirSync(join(dir, 'screenshots'))
+    .filter((name) => !name.startsWith('.'))
+    .sort()
+    .map((name, i) => {
+      const caption = captions.get(name);
+      return `- screenshots/${name}${i === 0 ? ' (the cover)' : ''}${caption === undefined ? '' : `: ${caption}`}`;
+    });
+
+  return [
+    `# ${title}`,
+    ...(blurb === '' ? [] : ['', blurb]),
+    '',
+    '## Entry outline',
+    '',
+    ...outline,
+    '',
+    '## Screenshots',
+    '',
+    ...shotLines,
+    '',
+    '',
+  ].join('\n');
 }
 
 // ---- dossier refusals: this block is the same in every make.fun game and app kit's main.ts ----
